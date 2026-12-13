@@ -42,20 +42,15 @@ source ~/.zshrc
 
 ## Set up accounts
 
-After signing in to Codex, save the current credentials under a name:
+To save your existing ChatGPT login, run `codex-accounts add personal --current`.
+
+To register a new account, run the following command and sign in with that account in the browser.
 
 ```bash
-mkdir -p ~/.codex/accounts
-install -m600 ~/.codex/auth.json ~/.codex/accounts/personal.json
+codex-accounts add work
 ```
 
-To add another account, sign out and sign in to Codex with that account, then save its `auth.json` under a different name:
-
-```bash
-codex logout
-codex login
-install -m600 ~/.codex/auth.json ~/.codex/accounts/work.json
-```
+Use `codex-accounts add work --device-auth` for device login. Login runs in a temporary Codex home. Your active session stays unchanged. Existing names and duplicate account IDs are rejected. Run `codex-accounts switch work` to activate the new account.
 
 Keep the files in `~/.codex/accounts` private. They contain login credentials; never commit or share them. Your Codex sessions stay in the same `~/.codex` directory.
 

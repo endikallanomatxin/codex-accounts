@@ -14,6 +14,7 @@ Layout:
         ...
 
 Commands:
+    codex-accounts add NAME [--current]
     codex-accounts list
     codex-accounts switch NAME
     codex-accounts usage
@@ -74,6 +75,12 @@ def parse_args() -> argparse.Namespace:
 
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("list", help="List registered accounts and show the active one.")
+
+    p_add = sub.add_parser("add", help="Register an account without switching.")
+    p_add.add_argument("name", help="New account name")
+    mode = p_add.add_mutually_exclusive_group()
+    mode.add_argument("--current", action="store_true", help="Register the current auth.json without logging in.")
+    mode.add_argument("--device-auth", action="store_true", help="Use Codex device login.")
 
     p_switch = sub.add_parser(
         "switch",
@@ -193,7 +200,7 @@ def discover_accounts(home: Path) -> list[Account]:
     return accounts
 
 
-def atomic_copy(src: Path, dst: Path) -> None:
+def atomic_copy(src: Path, dst: Path, *, replace: bool = True) -> None:
     """Copy an auth file atomically and keep it private (0600)."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(prefix=f".{dst.name}.", dir=str(dst.parent))
@@ -204,7 +211,10 @@ def atomic_copy(src: Path, dst: Path) -> None:
             out.flush()
             os.fsync(out.fileno())
         os.chmod(temp, 0o600)
-        os.replace(temp, dst)
+        if replace:
+            os.replace(temp, dst)
+        else:
+            os.link(temp, dst)  # Publish only if the name is still free.
     finally:
         try:
             temp.unlink()
@@ -730,12 +740,47 @@ def ensure_home(args: argparse.Namespace) -> Path:
     return home
 
 
+def command_add(args: argparse.Namespace) -> int:
+    name = args.name
+    if not name or name[0] in ".-" or not all(c.isalnum() or c in "._-@" for c in name):
+        raise ValueError("Use letters, digits, _, @, dots or hyphens. Start without a dot or hyphen.")
+
+    home = ensure_home(args)
+    dest = accounts_dir(home) / f"{name}.json"
+    if os.path.lexists(dest):
+        raise ValueError(f"Account name already in use: {name}")
+
+    with tempfile.TemporaryDirectory(prefix=".codex-add-", dir=home) as directory:
+        source = home / "auth.json"
+        if not args.current:
+            isolated = Path(directory)
+            (isolated / "config.toml").write_text('cli_auth_credentials_store = "file"\n', encoding="utf-8")
+            cmd = [args.codex_bin, "login"]
+            if args.device_auth:
+                cmd.append("--device-auth")
+            login = subprocess.run(cmd, env={**os.environ, "CODEX_HOME": directory})
+            if login.returncode:
+                raise RuntimeError("Codex login failed. No account added.")
+            source = isolated / "auth.json"
+
+        account_id = auth_account_id(source)
+        if not account_id:
+            raise ValueError("No ChatGPT account found in auth.json. Run codex-accounts add NAME to sign in.")
+        for account in discover_accounts(home):
+            if auth_account_id(account.path) == account_id:
+                raise ValueError(f"Account already registered as {account.name}.")
+        atomic_copy(source, dest, replace=False)
+
+    print(f"Registered {name}.")
+    return 0
+
+
 def command_list(args: argparse.Namespace) -> int:
     home = ensure_home(args)
     accounts = discover_accounts(home)
     if not accounts:
         print("No accounts registered.")
-        print(f"Add account files under {accounts_dir(home)}/<name>.json")
+        print("Run codex-accounts add NAME to register an account.")
         return 1
     active = find_active_account(home, accounts)
     active_name = active.name if active else None
@@ -916,6 +961,8 @@ def command_kick(args: argparse.Namespace) -> int:
 def main() -> int:
     args = parse_args()
     try:
+        if args.command == "add":
+            return command_add(args)
         if args.command == "list":
             return command_list(args)
         if args.command == "switch":
