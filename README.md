@@ -42,26 +42,37 @@ source ~/.zshrc
 
 ## Set up accounts
 
-After signing in to Codex, save the current credentials under a name:
+To save your existing ChatGPT login, run `codex-accounts add personal --current`.
+
+To register a new account, run the following command and sign in with that account in the browser.
 
 ```bash
-mkdir -p ~/.codex/accounts
-install -m600 ~/.codex/auth.json ~/.codex/accounts/personal.json
+codex-accounts add work
 ```
 
-To add another account, sign out and sign in to Codex with that account, then save its `auth.json` under a different name:
-
-```bash
-codex logout
-codex login
-install -m600 ~/.codex/auth.json ~/.codex/accounts/work.json
-```
+Use `codex-accounts add work --device-auth` for device login. Login runs in a temporary Codex home. Your active session stays unchanged. Existing names and duplicate account IDs are rejected. Run `codex-accounts switch work` to activate the new account.
 
 Keep the files in `~/.codex/accounts` private. They contain login credentials; never commit or share them. Your Codex sessions stay in the same `~/.codex` directory.
 
 If you previously used `codex-usage` with `~/.codex/auth-<name>.json`, the first `codex-accounts` command copies those files into `~/.codex/accounts/<name>.json`. Existing files are left in place, and names already present in `accounts/` are not overwritten.
 
 ## Usage
+
+Open another account in a separate terminal with `codex-accounts use work`.
+Run `codex-accounts use work --resume` for the shared local session picker,
+or pass a session ID after `--resume`. The main login and its daemon stay
+running. Use requires a Codex CLI with `--no-daemon` and a Unix-like system.
+For this invocation only, `use` disables Codex shell snapshots to avoid
+starting an extra interactive shell during startup. The launcher restores
+the terminal settings when Codex exits.
+
+The instance uses its own credentials while sharing the main home's
+`sessions`, `archived_sessions`, and SQLite location. This makes local
+conversation history available to every instance, including when a turn is
+sent through a different account. Close a conversation in one terminal
+before resuming it in another. Shared history across Codex processes is
+experimental. Use different threads for concurrent work, and wait for an
+instance to exit before switching to its account or running `kick` on it.
 
 ```bash
 codex-accounts list

@@ -14,8 +14,10 @@ Layout:
         ...
 
 Commands:
+    codex-accounts add NAME [--current]
     codex-accounts list
     codex-accounts switch NAME
+    codex-accounts use NAME [--resume [SESSION_ID]]
     codex-accounts usage
     codex-accounts kick [NAME]
 """
@@ -28,6 +30,7 @@ import hashlib
 import json
 import os
 import selectors
+import signal
 import shutil
 import subprocess
 import sys
@@ -75,11 +78,22 @@ def parse_args() -> argparse.Namespace:
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("list", help="List registered accounts and show the active one.")
 
+    p_add = sub.add_parser("add", help="Register an account without switching.")
+    p_add.add_argument("name", help="New account name")
+    mode = p_add.add_mutually_exclusive_group()
+    mode.add_argument("--current", action="store_true", help="Register the current auth.json without logging in.")
+    mode.add_argument("--device-auth", action="store_true", help="Use Codex device login.")
+
     p_switch = sub.add_parser(
         "switch",
         help="Save the current account state and activate another account.",
     )
     p_switch.add_argument("name", help="Account name from ~/.codex/accounts/<name>.json")
+
+    p_use = sub.add_parser("use", help="Open Codex with another account and the shared local sessions.")
+    p_use.add_argument("name", help="Registered account name.")
+    p_use.add_argument("--resume", nargs="?", const="", metavar="SESSION_ID",
+                       help="Resume a shared session by ID or open the session picker.")
 
     p_usage = sub.add_parser(
         "usage",
@@ -193,7 +207,7 @@ def discover_accounts(home: Path) -> list[Account]:
     return accounts
 
 
-def atomic_copy(src: Path, dst: Path) -> None:
+def atomic_copy(src: Path, dst: Path, *, replace: bool = True) -> None:
     """Copy an auth file atomically and keep it private (0600)."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(prefix=f".{dst.name}.", dir=str(dst.parent))
@@ -204,7 +218,10 @@ def atomic_copy(src: Path, dst: Path) -> None:
             out.flush()
             os.fsync(out.fileno())
         os.chmod(temp, 0o600)
-        os.replace(temp, dst)
+        if replace:
+            os.replace(temp, dst)
+        else:
+            os.link(temp, dst)  # Publish only if the name is still free.
     finally:
         try:
             temp.unlink()
@@ -730,12 +747,47 @@ def ensure_home(args: argparse.Namespace) -> Path:
     return home
 
 
+def command_add(args: argparse.Namespace) -> int:
+    name = args.name
+    if not name or name[0] in ".-" or not all(c.isalnum() or c in "._-@" for c in name):
+        raise ValueError("Use letters, digits, _, @, dots or hyphens. Start without a dot or hyphen.")
+
+    home = ensure_home(args)
+    dest = accounts_dir(home) / f"{name}.json"
+    if os.path.lexists(dest):
+        raise ValueError(f"Account name already in use: {name}")
+
+    with tempfile.TemporaryDirectory(prefix=".codex-add-", dir=home) as directory:
+        source = home / "auth.json"
+        if not args.current:
+            isolated = Path(directory)
+            (isolated / "config.toml").write_text('cli_auth_credentials_store = "file"\n', encoding="utf-8")
+            cmd = [args.codex_bin, "login"]
+            if args.device_auth:
+                cmd.append("--device-auth")
+            login = subprocess.run(cmd, env={**os.environ, "CODEX_HOME": directory})
+            if login.returncode:
+                raise RuntimeError("Codex login failed. No account added.")
+            source = isolated / "auth.json"
+
+        account_id = auth_account_id(source)
+        if not account_id:
+            raise ValueError("No ChatGPT account found in auth.json. Run codex-accounts add NAME to sign in.")
+        for account in discover_accounts(home):
+            if auth_account_id(account.path) == account_id:
+                raise ValueError(f"Account already registered as {account.name}.")
+        atomic_copy(source, dest, replace=False)
+
+    print(f"Registered {name}.")
+    return 0
+
+
 def command_list(args: argparse.Namespace) -> int:
     home = ensure_home(args)
     accounts = discover_accounts(home)
     if not accounts:
         print("No accounts registered.")
-        print(f"Add account files under {accounts_dir(home)}/<name>.json")
+        print("Run codex-accounts add NAME to register an account.")
         return 1
     active = find_active_account(home, accounts)
     active_name = active.name if active else None
@@ -779,6 +831,103 @@ def command_switch(args: argparse.Namespace) -> int:
     if daemon_status == "stopped":
         print("Stopped the shared Codex background server; the next Codex launch will reload this account.")
     return 0
+
+
+def run_interactive_codex(command: list[str], env: dict[str, str]) -> int:
+    if not os.isatty(0):
+        return subprocess.run(command, env=env).returncode
+
+    import termios
+
+    group = os.getpgrp()
+    if os.tcgetpgrp(0) != group:
+        raise RuntimeError("run use in the foreground to access the terminal")
+    saved = termios.tcgetattr(0)
+    # Keep zsh's job in control of the tty. Codex inherits its descriptors
+    # but helpers in the new session cannot change its foreground group.
+    handlers = {}
+    try:
+        with subprocess.Popen(command, env=env, start_new_session=True) as child:
+            def forward(signum, frame):
+                try:
+                    os.killpg(child.pid, signum)
+                except ProcessLookupError:
+                    pass
+
+            for sig in (signal.SIGWINCH, signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+                handlers[sig] = signal.signal(sig, forward)
+            return child.wait()
+    finally:
+        for sig, previous in handlers.items():
+            signal.signal(sig, previous)
+        try:
+            if os.tcgetpgrp(0) == group:
+                termios.tcsetattr(0, termios.TCSANOW, saved)
+        except (OSError, termios.error):
+            pass
+
+
+def command_use(args: argparse.Namespace) -> int:
+    import fcntl
+
+    home = ensure_home(args).resolve()
+    accounts = discover_accounts(home)
+    target = next((account for account in accounts if account.name == args.name), None)
+    if target is None:
+        raise ValueError(f"unknown account: {args.name}")
+
+    account_id = auth_account_id(target.path)
+    if account_id is None:
+        raise ValueError(f"no ChatGPT account found for {target.name}")
+    if auth_account_id(home / "auth.json") == account_id:
+        raise ValueError(f"{target.name} is already active. Open it with codex.")
+
+    lock_name = hashlib.sha256(account_id.encode()).hexdigest()
+    lock_path = accounts_dir(home) / f".use-{lock_name}.lock"
+    with lock_path.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError(f"Codex is already running through use for {target.name}") from None
+
+        # Keep these paths stable because Codex can index absolute session paths.
+        instance = home / "instances" / lock_name
+        instance.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for name in ("sessions", "archived_sessions"):
+            shared = home / name
+            shared.mkdir(exist_ok=True)
+            link = instance / name
+            if not link.is_symlink() or link.resolve() != shared.resolve():
+                link.symlink_to(shared, target_is_directory=True)
+        config = home / "config.toml"
+        instance_config = instance / config.name
+        if config.is_file():
+            shutil.copyfile(config, instance_config)
+        else:
+            instance_config.unlink(missing_ok=True)
+
+        auth = instance / "auth.json"
+        atomic_copy(target.path, auth)
+        original = auth.read_bytes()
+        env = {**os.environ, "CODEX_HOME": str(instance)}
+        env.setdefault("CODEX_SQLITE_HOME", str(home))
+        command = [args.codex_bin]
+        if args.resume is not None:
+            command.append("resume")
+        command.extend(["--no-daemon", "--disable", "shell_snapshot", "-c", 'cli_auth_credentials_store="file"'])
+        if args.resume:
+            command.extend(["--", args.resume])
+        try:
+            code = run_interactive_codex(command, env)
+            return code if code >= 0 else 128 - code
+        finally:
+            try:
+                if (auth.is_file() and auth.read_bytes() != original
+                        and auth_account_id(auth) == account_id
+                        and target.path.read_bytes() == original):
+                    atomic_copy(auth, target.path)
+            finally:
+                auth.unlink(missing_ok=True)
 
 
 def usage_json(results: list[QueryResult], active_name: str | None) -> str:
@@ -916,10 +1065,14 @@ def command_kick(args: argparse.Namespace) -> int:
 def main() -> int:
     args = parse_args()
     try:
+        if args.command == "add":
+            return command_add(args)
         if args.command == "list":
             return command_list(args)
         if args.command == "switch":
             return command_switch(args)
+        if args.command == "use":
+            return command_use(args)
         if args.command == "usage":
             return command_usage(args)
         if args.command == "kick":
