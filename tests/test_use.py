@@ -10,6 +10,45 @@ SCRIPT = Path(__file__).resolve().parents[1] / "codex-accounts.py"
 
 
 class UseTests(unittest.TestCase):
+    def test_last_launcher_saves_shared_credentials(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            (home / "accounts").mkdir()
+            work = home / "accounts/work.json"
+            original = '{"tokens":{"account_id":"work"}}'
+            work.write_text(original)
+            codex = home / "codex"
+            codex.write_text("""#!/bin/sh
+set -eu
+auth="$CODEX_HOME/auth.json"
+if ! grep -q refreshed "$auth"; then
+    echo '{"tokens":{"account_id":"work","access_token":"refreshed"}}' > "$auth"
+    echo first
+else
+    echo joined
+fi
+read -r line
+grep -q refreshed "$auth"
+""")
+            codex.chmod(0o700)
+            command = [sys.executable, SCRIPT, "--codex-home", home,
+                       "--codex-bin", codex, "use", "work"]
+            def launch():
+                return subprocess.Popen(command, stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, text=True)
+
+            with launch() as first:
+                self.assertEqual(first.stdout.readline(), "first\n")
+                with launch() as second:
+                    self.assertEqual(second.stdout.readline(), "joined\n")
+                    first.communicate("\n", timeout=5)
+                    self.assertEqual(first.returncode, 0)
+                    self.assertEqual(work.read_text(), original)
+                    second.communicate("\n", timeout=5)
+                    self.assertEqual(second.returncode, 0)
+            self.assertIn("refreshed", work.read_text())
+            self.assertEqual(list((home / "instances").glob("*/auth.json")), [])
+
     def test_resume_shares_history_and_keeps_auth_separate(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)

@@ -884,31 +884,49 @@ def command_use(args: argparse.Namespace) -> int:
 
     lock_name = hashlib.sha256(account_id.encode()).hexdigest()
     lock_path = accounts_dir(home) / f".use-{lock_name}.lock"
-    with lock_path.open("a") as lock:
+    instance = home / "instances" / lock_name
+    auth = instance / "auth.json"
+    # Serialize arrivals and departures, including non-atomic flock upgrades.
+    # Each launcher holds a shared lease for the lifetime of its child.
+    with lock_path.with_suffix(".gate").open("a+") as gate, lock_path.open("a") as lease:
+        fcntl.flock(gate, fcntl.LOCK_EX)
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise RuntimeError(f"Codex is already running through use for {target.name}") from None
-
-        # Keep these paths stable because Codex can index absolute session paths.
-        instance = home / "instances" / lock_name
-        instance.mkdir(mode=0o700, parents=True, exist_ok=True)
-        for name in ("sessions", "archived_sessions"):
-            shared = home / name
-            shared.mkdir(exist_ok=True)
-            link = instance / name
-            if not link.is_symlink() or link.resolve() != shared.resolve():
-                link.symlink_to(shared, target_is_directory=True)
-        config = home / "config.toml"
-        instance_config = instance / config.name
-        if config.is_file():
-            shutil.copyfile(config, instance_config)
+            try:
+                fcntl.flock(lease, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RuntimeError(
+                    f"Close the older codex-accounts use session for {target.name} first"
+                ) from None
+            if auth_account_id(auth) != account_id:
+                raise RuntimeError(f"Unexpected instance credentials for {target.name}")
         else:
-            instance_config.unlink(missing_ok=True)
+            # Keep these paths stable because Codex can index absolute session paths.
+            instance.mkdir(mode=0o700, parents=True, exist_ok=True)
+            for name in ("sessions", "archived_sessions"):
+                shared = home / name
+                shared.mkdir(exist_ok=True)
+                link = instance / name
+                if not link.is_symlink() or link.resolve() != shared.resolve():
+                    link.symlink_to(shared, target_is_directory=True)
+            config = home / "config.toml"
+            instance_config = instance / config.name
+            if config.is_file():
+                shutil.copyfile(config, instance_config)
+            else:
+                instance_config.unlink(missing_ok=True)
 
-        auth = instance / "auth.json"
-        atomic_copy(target.path, auth)
-        original = auth.read_bytes()
+            atomic_copy(target.path, auth)
+            # Any launcher can be the last to leave. Preserve the initial
+            # fingerprint so an independent credential update wins.
+            gate.seek(0)
+            gate.truncate()
+            gate.write(hashlib.sha256(auth.read_bytes()).hexdigest())
+            gate.flush()
+            fcntl.flock(lease, fcntl.LOCK_SH)
+        fcntl.flock(gate, fcntl.LOCK_UN)
+
         env = {**os.environ, "CODEX_HOME": str(instance)}
         env.setdefault("CODEX_SQLITE_HOME", str(home))
         command = [args.codex_bin]
@@ -919,15 +937,24 @@ def command_use(args: argparse.Namespace) -> int:
             command.extend(["--", args.resume])
         try:
             code = run_interactive_codex(command, env)
-            return code if code >= 0 else 128 - code
         finally:
+            fcntl.flock(gate, fcntl.LOCK_EX)
             try:
-                if (auth.is_file() and auth.read_bytes() != original
-                        and auth_account_id(auth) == account_id
-                        and target.path.read_bytes() == original):
-                    atomic_copy(auth, target.path)
-            finally:
-                auth.unlink(missing_ok=True)
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass  # Another launcher still needs the instance.
+            else:
+                try:
+                    gate.seek(0)
+                    original = gate.read()
+                    if (auth.is_file() and auth_account_id(auth) == account_id
+                            and hashlib.sha256(auth.read_bytes()).hexdigest() != original
+                            and hashlib.sha256(target.path.read_bytes()).hexdigest() == original):
+                        atomic_copy(auth, target.path)
+                finally:
+                    auth.unlink(missing_ok=True)
+                    gate.truncate(0)
+        return code if code >= 0 else 128 - code
 
 
 def usage_json(results: list[QueryResult], active_name: str | None) -> str:

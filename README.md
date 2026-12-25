@@ -66,13 +66,17 @@ For this invocation only, `use` disables Codex shell snapshots to avoid
 starting an extra interactive shell during startup. The launcher restores
 the terminal settings when Codex exits.
 
+Repeat `codex-accounts use work` in other terminals to share the same account
+instance. The first launcher loads credentials and the last one saves refreshed
+credentials and removes the instance copy.
+
 The instance uses its own credentials while sharing the main home's
 `sessions`, `archived_sessions`, and SQLite location. This makes local
 conversation history available to every instance, including when a turn is
 sent through a different account. Close a conversation in one terminal
 before resuming it in another. Shared history across Codex processes is
-experimental. Use different threads for concurrent work, and wait for an
-instance to exit before switching to its account or running `kick` on it.
+experimental. Use different threads for concurrent work, and wait for all
+launchers for that account to exit before switching to its account or running `kick` on it.
 
 ```bash
 codex-accounts list
